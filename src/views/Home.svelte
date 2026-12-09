@@ -4,6 +4,7 @@
   import { onDestroy, onMount, tick, untrack } from 'svelte'
   import { observeSortToolbar } from '../lib/homeSortToolbar'
   import { observeSearchBoxVisibility } from '../lib/searchBoxVisibility'
+  import { getHomeScrollSteps } from '../lib/homeScroll'
   import { getBookmarkQuickAddUrl } from '../lib/bookmarkQuickAdd'
   import Sidebar from '../components/Sidebar.svelte'
   import CategorySection from '../components/CategorySection.svelte'
@@ -118,6 +119,7 @@
   let scrollFrame: number | null = null
   let scrollSpySuppressedUntil = 0
   let homeSortMode = $state(false)
+  let homeSortCategoryId: number | null = null
   let homeSortSaving = $state(false)
   // 每次整体替换；不做深层代理。
   let homeSortDraft: PublicBookmark[] = $state.raw([])
@@ -250,15 +252,25 @@
     ))
   }
 
-  function startHomeSort(): void {
+  async function startHomeSort(categoryId: number): Promise<void> {
     if (homeSortMode) return
     homeSortError = ''
     homeSortDraft = [...sortedBookmarks]
+    homeSortCategoryId = categoryId
     homeSortMode = true
+    const targetId = normalizeSectionId(categoryId)
+    activeId = targetId
+
+    // 排序会展开前面的分类，等展开后的目标节点就位再读取位置。
+    await tick()
+    if (!homeSortMode) return
+    const target = document.getElementById(targetId)
+    if (target) scrollToHomeSortTarget(target)
   }
 
   function cancelHomeSort(): void {
     homeSortMode = false
+    homeSortCategoryId = null
     homeSortDraft = []
     homeSortError = ''
   }
@@ -302,21 +314,33 @@
       return
     }
 
+    const categoryId = homeSortCategoryId
     homeSortSaving = true
     homeSortError = ''
     try {
       const categoryOrders = buildHomeSortCategoryOrders(sortedCategories, homeSortDraft)
       await onReorganizeBookmarks(categoryOrders)
-      cancelHomeSort()
     } catch (error) {
       // 整理接口是全量提交，失败说明草稿与服务端集合已不一致：
       // 丢弃草稿退出排序会话，但保留工具条用于展示错误，否则错误没有落点。
-      homeSortMode = false
-      homeSortDraft = []
+      cancelHomeSort()
       homeSortError = getErrorMessage(error)
+      return
     } finally {
       homeSortSaving = false
     }
+
+    cancelHomeSort()
+    if (categoryId === null) return
+    const { root, child } = resolveHomeCategorySelection(categoryForest, categoryId)
+    if (!root || (child?.id ?? root.id) !== categoryId) return
+
+    setSelectedCategory(root.id, categoryId)
+    activeId = normalizeSectionId(categoryId)
+    // 普通视图的子分类内容在父分类分组内，等收起后再定位整个分组。
+    await tick()
+    const target = rootSectionNodes.get(root.id)
+    if (target) scrollToHomeSortTarget(target)
   }
 
   function scheduleSearchFilterUpdate(value: string): void {
@@ -395,20 +419,45 @@
     if (nextId !== activeId) activeId = nextId
   }
 
-  async function scrollContentIntoView(): Promise<void> {
-    await tick()
-    if (!contentAnchor || typeof window === 'undefined') return
+  function interruptHomeScroll(event: Event): void {
+    if (event.type === 'keydown' && !['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes((event as KeyboardEvent).key)) return
+    if (performance.now() >= scrollSpySuppressedUntil) return
+    scrollSpySuppressedUntil = 0
+    // Native programmatic smooth scroll is not consistently interrupted by user input.
+    // Stop at the current position before letting the wheel, touch, or key scroll normally.
+    window.scrollTo({ top: window.scrollY, behavior: 'instant' })
+    scheduleActiveRootUpdate()
+  }
 
-    const targetRect = contentAnchor.getBoundingClientRect()
+  function scrollHomeTo(target: HTMLElement, behavior: ScrollBehavior = 'smooth', desiredTopDistance = navigationScrollOffset): void {
+    const currentScroll = window.scrollY
+    const targetRect = target.getBoundingClientRect()
     const finalScroll = getHomeScrollTarget({
-      currentScroll: window.scrollY,
+      currentScroll,
       targetTop: targetRect.top,
       windowHeight: window.innerHeight,
       documentHeight: document.documentElement.scrollHeight,
-      desiredTopDistance: navigationScrollOffset,
+      desiredTopDistance,
     })
+    const steps = getHomeScrollSteps({
+      currentScroll,
+      targetScroll: finalScroll,
+      windowHeight: window.innerHeight,
+      animate: behavior === 'smooth' && window.matchMedia?.('(prefers-reduced-motion: no-preference)').matches === true,
+    })
+    for (const step of steps) window.scrollTo(step)
+  }
 
-    window.scrollTo({ top: finalScroll, behavior: 'smooth' })
+  function scrollToHomeSortTarget(target: HTMLElement): void {
+    scrollSpySuppressedUntil = performance.now() + 900
+    const offset = isTopNavigation ? Math.max(navigationScrollOffset, topNavBottom + 12) : navigationScrollOffset
+    scrollHomeTo(target, 'instant', offset)
+  }
+
+  async function scrollContentIntoView(): Promise<void> {
+    await tick()
+    if (!contentAnchor || typeof window === 'undefined') return
+    scrollHomeTo(contentAnchor)
   }
 
   async function handleNavigate(id: string | number): Promise<void> {
@@ -428,15 +477,7 @@
       return
     }
 
-    const targetRect = targetNode.getBoundingClientRect()
-    const finalScroll = getHomeScrollTarget({
-      currentScroll: window.scrollY,
-      targetTop: targetRect.top,
-      windowHeight: window.innerHeight,
-      documentHeight: document.documentElement.scrollHeight,
-      desiredTopDistance: navigationScrollOffset,
-    })
-    window.scrollTo({ top: finalScroll, behavior: 'smooth' })
+    scrollHomeTo(targetNode)
   }
   async function focusCategory(categoryId: number): Promise<void> {
     // focus 请求由响应式语句触发；等当前更新结束后再改选择，让分类分组重新派生。
@@ -484,6 +525,9 @@
     }
 
     window.addEventListener('scroll', scheduleActiveRootUpdate, { passive: true })
+    window.addEventListener('wheel', interruptHomeScroll, { passive: true })
+    window.addEventListener('touchstart', interruptHomeScroll, { passive: true })
+    window.addEventListener('keydown', interruptHomeScroll)
     scheduleActiveRootUpdate()
 
     // 观察首页搜索框离屏状态，驱动浮动搜索按钮（REQ-01 / FR-1.1）。排除设置页的 .preview 实例。
@@ -501,6 +545,9 @@
     cancelSearchFilterUpdate()
     if (typeof window !== 'undefined') {
       window.removeEventListener('scroll', scheduleActiveRootUpdate)
+      window.removeEventListener('wheel', interruptHomeScroll)
+      window.removeEventListener('touchstart', interruptHomeScroll)
+      window.removeEventListener('keydown', interruptHomeScroll)
       if (scrollFrame != null) window.cancelAnimationFrame(scrollFrame)
     }
   })
@@ -707,7 +754,7 @@
                 reserveActions={isAuthenticated}
                 onCreateSubcategory={isAuthenticated && onOpenCreateCategory ? () => onOpenCreateCategory?.(category.id) : undefined}
                 onAddBookmark={isAuthenticated && !homeSortMode && onOpenCreateBookmark ? () => onOpenCreateBookmark?.(selectedCategory.id) : undefined}
-                onRequestSort={isAuthenticated && !homeSortMode ? startHomeSort : undefined}
+                onRequestSort={isAuthenticated && !homeSortMode ? () => startHomeSort(selectedCategory.id) : undefined}
                 onSelect={(id) => handleScopeSelect(category.id, id)}
                 {publicCategoryIds}
                 iconAccessKey={visibleIconAccessKey}
@@ -783,7 +830,7 @@
                     onCreateSubcategory={isAuthenticated && onOpenCreateCategory ? () => onOpenCreateCategory?.(category.id) : undefined}
                     onAddBookmark={onOpenCreateBookmark}
                     onEditBookmark={onEditBookmark}
-                    onRequestSort={startHomeSort}
+                    onRequestSort={() => startHomeSort(selectedCategory.id)}
                     onCancelSortSession={cancelHomeSort}
                     onSaveSortSession={saveHomeSort}
                     onSortDraft={handleHomeSortDraft}
